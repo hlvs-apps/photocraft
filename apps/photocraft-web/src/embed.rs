@@ -238,6 +238,10 @@ const _: () = assert!(SNAPSHOT_DRAG_SLICE_MS < SNAPSHOT_SLICE_MS, "a drag gets t
 /// larger steps to be done in time.
 pub const SNAPSHOT_HIDDEN_SLICE_MS: f64 = 100.0;
 const _: () = assert!(SNAPSHOT_SLICE_MS < SNAPSHOT_HIDDEN_SLICE_MS, "a hidden page gets the larger step");
+/// Turns a new copy waits at most for the GUI to stop drawing before its first step
+/// ([`Settle`]): about half a second of frames. A GUI that keeps drawing (an animation) gets its
+/// copy anyway.
+pub const SNAPSHOT_SETTLE_MAX_TURNS: u32 = 30;
 /// A visible page's step waits for the next frame ([`schedule_step`]); a page hidden meanwhile
 /// draws none, and this timer runs the step instead.
 #[cfg(target_arch = "wasm32")]
@@ -271,18 +275,23 @@ pub struct Finished {
 /// One recovery copy of one revision, written a slice per frame so the GUI never stalls: the
 /// document is frozen (an `Arc` of it; editing goes on copy-on-write), its tiles and blobs are
 /// hashed with a time budget that resumes where it stopped, and only the parts the host does not
-/// hold yet are compressed, one at a time, and posted as they are made.
+/// hold yet are compressed, a 32 KiB frame at a time, and posted as they are complete.
+///
+/// A step stops at the first unit of work that ends past its budget, and does at least one, so
+/// every step gets further: a unit is a tile's hash or 64 KiB of a blob's, one of the steps that
+/// make the manifest ([`photocraft_format::PartsSoFar`]), or one frame of a part
+/// ([`photocraft_format::PARTS_FRAME_BYTES`]). No unit is the size of a whole object or of the
+/// whole manifest, and the budget never grows.
 pub struct SnapshotRun {
     revision: u64,
     doc: std::sync::Arc<photocraft_doc::Document>,
     parts: Option<photocraft_format::Parts>,
+    /// The steps of making the parts done so far.
+    so_far: photocraft_format::PartsSoFar,
     next: usize,
     sent: std::collections::HashSet<String>,
-    /// The budget of the next step when the last one could not get further (an object too
-    /// large for one step: doubled until it fits, so the copy always completes).
-    stretched_ms: f64,
-    /// A running estimate of one part's compression time.
-    part_ms: f64,
+    /// The frames of the part being compressed.
+    frames: photocraft_format::PartFrames,
     work_ms: f64,
     max_slice_ms: f64,
     slices: u32,
@@ -290,7 +299,18 @@ pub struct SnapshotRun {
 
 impl SnapshotRun {
     pub fn new(doc: std::sync::Arc<photocraft_doc::Document>, revision: u64) -> Self {
-        Self { revision, doc, parts: None, next: 0, sent: Default::default(), stretched_ms: 0.0, part_ms: 0.0, work_ms: 0.0, max_slice_ms: 0.0, slices: 0 }
+        Self {
+            revision,
+            doc,
+            parts: None,
+            so_far: Default::default(),
+            next: 0,
+            sent: Default::default(),
+            frames: Default::default(),
+            work_ms: 0.0,
+            max_slice_ms: 0.0,
+            slices: 0,
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -308,44 +328,39 @@ impl SnapshotRun {
         post: &mut dyn FnMut(&str, Vec<u8>),
     ) -> RunStep {
         let start = now();
-        let deadline = start + budget_ms.max(self.stretched_ms);
+        let deadline = start + budget_ms;
+        let over = || now() >= deadline;
+        // Whether this step did a unit of work yet: the first one is done whatever the clock says.
+        let mut worked = false;
         if self.parts.is_none() {
-            let over = || now() >= deadline;
-            match cache.prepare_parts_until(&self.doc, &over) {
-                (Ok(parts), _) => {
-                    self.parts = Some(parts);
-                    self.stretched_ms = 0.0;
-                }
-                (Err(photocraft_format::FormatError::Cancelled(_)), progressed) => {
-                    self.stretched_ms = if progressed { 0.0 } else { (budget_ms.max(self.stretched_ms)) * 2.0 };
+            match cache.prepare_parts_until(&self.doc, &over, &mut self.so_far) {
+                Ok(parts) => self.parts = Some(parts),
+                Err(photocraft_format::FormatError::Cancelled(_)) => {
                     self.account(now() - start);
                     return RunStep::Continue;
                 }
-                (Err(e), _) => return RunStep::Failed(e.to_string()),
+                Err(e) => return RunStep::Failed(e.to_string()),
             }
+            worked = true;
         }
         let Some(parts) = self.parts.as_ref() else { return RunStep::Continue };
-        let mut compressed = false;
         while let Some(path) = parts.path(self.next) {
             if known.contains(path) || self.sent.contains(path) {
                 self.next += 1;
                 continue;
             }
-            // At least one part per step, then only while the next one is likely to fit.
-            if compressed && now() + self.part_ms > deadline {
+            if worked && over() {
                 break;
             }
-            let t = now();
-            let data = match photocraft_io::compress_part(parts, self.next) {
-                Ok(data) => data,
+            let done = match parts.compress_some(self.next, &mut self.frames, &over) {
+                Ok(done) => done,
                 Err(e) => return RunStep::Failed(e.to_string()),
             };
-            let took = now() - t;
-            self.part_ms = if self.part_ms == 0.0 { took } else { self.part_ms * 0.7 + took * 0.3 };
+            worked = true;
+            let Some(data) = done else { break };
             post(path, data);
             self.sent.insert(path.to_owned());
             self.next += 1;
-            compressed = true;
         }
         let complete = parts.path(self.next).is_none();
         self.account(now() - start);
@@ -574,7 +589,7 @@ impl Embed {
             SnapshotStep::Wait(ms) => ctx.request_repaint_after(std::time::Duration::from_secs_f64(ms / 1000.0)),
             SnapshotStep::Snapshot => {
                 stepper.run = Some(SnapshotRun::new(st.doc.clone(), st.revision));
-                stepper.warmup_paints = Some(2);
+                stepper.settle = Some(Settle::default());
                 stepper.cache = Some(st.pcraft_cache.clone());
                 let msg = message("snapshot-start");
                 set(&msg, "revision", &(st.revision as f64).into());
@@ -727,12 +742,36 @@ struct Stepper {
     pointer_down: bool,
     /// The document's revision the last frame saw.
     latest: u64,
-    /// Let pending GUI paint frames finish before starting background copy work.
-    warmup_paints: Option<u8>,
+    /// A new copy waits for the GUI to stop drawing before its first step.
+    settle: Option<Settle>,
     /// A step is scheduled.
     scheduled: bool,
     /// How the last copy ended, for the schedule (read by the next frame).
     outcome: Option<Outcome>,
+}
+
+/// A copy waiting for the GUI to stop drawing. The edit that made it, and the frame that
+/// started it, can leave GUI frames to come (egui draws a second frame after each repaint
+/// request, a heavy edit more): a GUI frame on the CPU canvas costs tens of milliseconds, and a
+/// copy step in the same frame would add to it. So the copy begins only after a turn in which no
+/// GUI frame ran ([`Settle::turn`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Settle {
+    /// egui's frame count at the last turn.
+    pass: Option<u64>,
+    turns: u32,
+}
+
+impl Settle {
+    /// One turn of the browser (a frame and what follows it), with egui's frame count `pass`
+    /// then: whether the copy may begin. Not on the first turn, then once no GUI frame ran since
+    /// the last turn, or after [`SNAPSHOT_SETTLE_MAX_TURNS`] whatever the GUI does.
+    pub fn turn(&mut self, pass: u64) -> bool {
+        let settled = self.pass == Some(pass);
+        self.pass = Some(pass);
+        self.turns += 1;
+        settled || self.turns >= SNAPSHOT_SETTLE_MAX_TURNS
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -819,12 +858,13 @@ fn step_copy(stepper: Rc<RefCell<Stepper>>, host: Host, ctx: egui::Context) {
         s.scheduled = false;
         let Some(run) = s.run.as_ref() else { return };
         let revision = run.revision();
-        if let Some(left) = s.warmup_paints {
-            // A heavy edit can leave another expensive GUI paint pending after its first frame.
-            // Do no hashing, compression or transfers in these two paint turns. Hidden pages
-            // have no paint to wait for and begin immediately through the timer fallback.
-            let announce = left <= 1 || web_sys::window().is_some_and(|w| page_hidden(&w));
-            s.warmup_paints = if announce { None } else { Some(left - 1) };
+        if let Some(settle) = s.settle.as_mut() {
+            // No hashing, compression or transfers while the GUI still draws (see `Settle`).
+            // Hidden pages draw nothing and begin at once.
+            let announce = settle.turn(ctx.cumulative_pass_nr()) || web_sys::window().is_some_and(|w| page_hidden(&w));
+            if announce {
+                s.settle = None;
+            }
             drop(s);
             if announce {
                 let msg = message("snapshot-work");
@@ -1204,12 +1244,60 @@ mod tests {
 
     #[test]
     fn an_object_larger_than_one_step_still_gets_its_copy_written() {
-        // A step budget far below what hashing one tile takes on this clock: the budget doubles
-        // while a step gets no further, so the copy completes anyway.
+        // A step budget below one read of this clock: every step still does one unit of work, so
+        // the copy completes anyway.
         let doc = std::sync::Arc::new(tiled_document());
         let cache = photocraft_io::PcraftExportCache::default();
         let mut run = SnapshotRun::new(doc, 1);
         let (posted, _, done) = run_to_end(&mut run, &cache, &Default::default(), 0.5);
         assert_eq!(posted.len(), done.paths.len());
+    }
+
+    #[test]
+    fn no_step_runs_past_its_budget_where_hashing_ends_or_a_tile_compresses() {
+        // On this clock a step's time is how often it looked at the clock: once at its start,
+        // once after each unit of work, once to account for itself. A step that stops at the
+        // first unit ending past its budget takes at most the budget and one tick more, then the
+        // tick of its accounting. It used to double its budget where the last hash left only the
+        // manifest to make (6, 12, 24 … ticks), and to compress a whole tile as one unit.
+        for budget in [SNAPSHOT_DRAG_SLICE_MS, SNAPSHOT_SLICE_MS] {
+            let cache = photocraft_io::PcraftExportCache::default();
+            let mut run = SnapshotRun::new(std::sync::Arc::new(tiled_document()), 1);
+            let (posted, steps, done) = run_to_end(&mut run, &cache, &Default::default(), budget);
+            assert_eq!(posted.len(), done.paths.len());
+            assert!(done.max_slice_ms <= budget + 2.0, "budget {budget}: a step of {} ticks in {steps}", done.max_slice_ms);
+        }
+    }
+
+    #[test]
+    fn a_copy_begins_once_a_turn_passed_without_a_gui_frame() {
+        let mut settle = Settle::default();
+        assert!(!settle.turn(40), "never on the first turn");
+        assert!(!settle.turn(41), "the GUI drew a frame since");
+        assert!(!settle.turn(42), "and another");
+        assert!(settle.turn(42), "a turn without one");
+        // A GUI that keeps drawing gets its copy after the most turns a copy waits.
+        let mut settle = Settle::default();
+        let turns = (0..u64::from(SNAPSHOT_SETTLE_MAX_TURNS) * 2).position(|pass| settle.turn(pass)).map(|n| n + 1);
+        assert_eq!(turns, Some(SNAPSHOT_SETTLE_MAX_TURNS as usize));
+    }
+
+    #[test]
+    fn edits_between_slices_do_not_change_the_frozen_copy() {
+        let mut live = std::sync::Arc::new(tiled_document());
+        let frozen = live.clone();
+        let cache = photocraft_io::PcraftExportCache::default();
+        let mut run = SnapshotRun::new(live.clone(), 1);
+        assert!(matches!(run.step(&cache, &Default::default(), 0.0, &|| 0.0, &mut |_, _| panic!("hashing only")), RunStep::Continue));
+        let edited = std::sync::Arc::make_mut(&mut live);
+        edited.name = "edited during copy".into();
+        edited.layers[0].surface_mut().unwrap().write_pixel(0, 0, &[1.0, 0.0, 0.0, 1.0]);
+        let (posted, _, done) = run_to_end(&mut run, &cache, &Default::default(), 0.0);
+        let bundle = photocraft_io::bundle_from_parts(&done.manifest, &posted).unwrap();
+        assert_eq!(photocraft_format::load_from_bytes(&bundle).unwrap(), *frozen);
+        let mut next = SnapshotRun::new(live.clone(), 2);
+        let (posted, _, done) = run_to_end(&mut next, &cache, &Default::default(), 0.0);
+        let bundle = photocraft_io::bundle_from_parts(&done.manifest, &posted).unwrap();
+        assert_eq!(photocraft_format::load_from_bytes(&bundle).unwrap(), *live);
     }
 }
