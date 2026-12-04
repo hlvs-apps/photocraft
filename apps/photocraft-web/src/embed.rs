@@ -1281,4 +1281,23 @@ mod tests {
         let turns = (0..u64::from(SNAPSHOT_SETTLE_MAX_TURNS) * 2).position(|pass| settle.turn(pass)).map(|n| n + 1);
         assert_eq!(turns, Some(SNAPSHOT_SETTLE_MAX_TURNS as usize));
     }
+
+    #[test]
+    fn edits_between_slices_do_not_change_the_frozen_copy() {
+        let mut live = std::sync::Arc::new(tiled_document());
+        let frozen = live.clone();
+        let cache = photocraft_io::PcraftExportCache::default();
+        let mut run = SnapshotRun::new(live.clone(), 1);
+        assert!(matches!(run.step(&cache, &Default::default(), 0.0, &|| 0.0, &mut |_, _| panic!("hashing only")), RunStep::Continue));
+        let edited = std::sync::Arc::make_mut(&mut live);
+        edited.name = "edited during copy".into();
+        edited.layers[0].surface_mut().unwrap().write_pixel(0, 0, &[1.0, 0.0, 0.0, 1.0]);
+        let (posted, _, done) = run_to_end(&mut run, &cache, &Default::default(), 0.0);
+        let bundle = photocraft_io::bundle_from_parts(&done.manifest, &posted).unwrap();
+        assert_eq!(photocraft_format::load_from_bytes(&bundle).unwrap(), *frozen);
+        let mut next = SnapshotRun::new(live.clone(), 2);
+        let (posted, _, done) = run_to_end(&mut next, &cache, &Default::default(), 0.0);
+        let bundle = photocraft_io::bundle_from_parts(&done.manifest, &posted).unwrap();
+        assert_eq!(photocraft_format::load_from_bytes(&bundle).unwrap(), *live);
+    }
 }

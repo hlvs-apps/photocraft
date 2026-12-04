@@ -2075,3 +2075,30 @@ fn manifest_depth_scan_can_stop_inside_a_long_string() {
     let cancel = || calls.fetch_add(1, Ordering::Relaxed) >= 4;
     assert!(matches!(check_manifest_depth_with(&bytes, &Interrupt::cancel_only(&cancel)), Err(FormatError::Cancelled(_))));
 }
+
+#[cfg(test)]
+#[test]
+fn concatenated_frames_enforce_limits_and_reject_truncation() {
+    let first = compress(b"abc");
+    let second = compress(b"def");
+    let data = [first.as_slice(), second.as_slice()].concat();
+    assert_eq!(decompress(&data, 6, "frames").unwrap(), b"abcdef");
+    for end in 0..data.len() {
+        assert!(decompress(&data[..end], 6, "truncated").is_err(), "prefix {end}");
+    }
+    assert!(matches!(decompress_bounded(&data, 5, None, "limit"), Err(FormatError::LimitExceeded(_))));
+    let mut trailing = data;
+    trailing.extend_from_slice(&[0; 8]);
+    assert!(decompress(&trailing, 6, "garbage").is_err());
+    // An attacker-declared window beyond ruzstd's default cap must fail before allocation.
+    let huge_window = [0x28, 0xb5, 0x2f, 0xfd, 0, 0xff, 1, 0, 0];
+    assert!(decompress_bounded(&huge_window, 6, None, "window").is_err());
+    // The pre-multiframe reader stops at frame one. Tiles fail exact-size validation;
+    // blobs fail the whole-object content hash, rather than returning a partial document.
+    let mut old = ruzstd::decoding::StreamingDecoder::new(trailing.as_slice()).unwrap();
+    let mut prefix = Vec::new();
+    old.read_to_end(&mut prefix).unwrap();
+    assert_eq!(prefix, b"abc");
+    assert_ne!(prefix.len(), 6);
+    assert_ne!(hash_bytes(&prefix), hash_bytes(b"abcdef"));
+}

@@ -100,6 +100,10 @@ and hand back later:
 - Objects are content-addressed, so the host keeps each part as a record of its own: a small
   edit after a complete copy sends only the tiles it changed. The host keeps the newest complete
   copy per document and drops parts no copy names. It is never a save: `dirty` stays `true`.
+  Recovery parts containing multiple zstd frames require the multi-frame reader. Older builds
+  reject Restore with `open-failed` (tile length or blob hash mismatch), before opening the
+  document. Keep the recovery copy so it can be restored by a compatible build. Ordinary
+  `.pcraft` saves still use single-frame objects.
 - The host drops the copy once the document is saved (the app then forgets what the host held)
   or the user discards the changes. On the next open it offers it: `open` with the copy's
   `parts` and `unsaved: true` restores the work as unsaved changes, which the user then saves the
