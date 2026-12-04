@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{Document, Layer, LayerContent};
-use photocraft_format::{FormatError, PcraftWriter, SaveLimits, bundle_from_parts, load_from_bytes};
+use photocraft_format::{FormatError, PartsSoFar, PcraftWriter, SaveLimits, bundle_from_parts, load_from_bytes};
 use photocraft_geom::{Rect, Size};
 use photocraft_raster::{Interrupt, Surface};
 
@@ -223,4 +223,74 @@ fn oversized_float_tiles_keep_the_fast_uncompressed_recovery_path() {
     assert!(objects[0].1.len() > 256 * 256 * 5 * 4, "oversized tiles must retain raw encoding, not run the full compressor");
     let bundle = bundle_from_parts(parts.manifest(), &objects, &Interrupt::NONE).unwrap();
     assert_eq!(load_from_bytes(&bundle).unwrap(), doc);
+}
+
+#[test]
+fn a_sliced_prepare_gets_further_every_call_and_ends_hashing_without_a_larger_budget() {
+    // The time is always up: every call stops after its first unit of work.
+    let doc = document();
+    let whole = PcraftWriter::new().prepare_parts(&doc, &SaveLimits::default(), &Interrupt::NONE).unwrap();
+    let mut writer = PcraftWriter::new();
+    let sliced = |writer: &mut PcraftWriter| {
+        let mut so_far = PartsSoFar::default();
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            assert!(calls < 100, "a sliced prepare must make progress");
+            match writer.prepare_parts_sliced(&doc, &SaveLimits::default(), &|| true, &mut so_far) {
+                Ok(parts) => return (parts, calls),
+                Err(FormatError::Cancelled(_)) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+    };
+    // Twelve tiles, one per call (the walk ends in the call of the last), then the three other
+    // steps of the manifest, a call each. None needs more time than one unit.
+    let (parts, calls) = sliced(&mut writer);
+    assert_eq!(calls, 12 + 3);
+    assert_eq!(parts.manifest(), whole.manifest());
+    assert_eq!(parts.paths().collect::<Vec<_>>(), whole.paths().collect::<Vec<_>>());
+    // Every hash known: the manifest's four steps.
+    assert_eq!(sliced(&mut writer).1, 4);
+}
+
+/// One 256×256 RGBA8 tile of noise: 256 KiB that hardly compresses.
+fn noise_document() -> Document {
+    let mut doc = Document::new("noise", Size::new(256, 256), ColorMode::Rgb, SampleType::U8);
+    let mut seed = 0x2545_f491u32;
+    let pixels: Vec<f32> = (0..256 * 256 * 4)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            f32::from(seed as u8) / 255.0
+        })
+        .collect();
+    let mut surface = Surface::new(doc.pixel_format());
+    surface.try_write_region(Rect::from_xywh(0, 0, 256, 256), &pixels).unwrap();
+    doc.layers.push(Layer::new("noise", LayerContent::Raster(surface)));
+    doc
+}
+
+#[test]
+fn a_part_compresses_a_frame_at_a_time_and_its_frames_open_as_one_object() {
+    let doc = noise_document();
+    let parts = PcraftWriter::new().prepare_parts(&doc, &SaveLimits::default(), &Interrupt::NONE).unwrap();
+    assert_eq!(parts.len(), 1);
+    // Asked to stop after every frame: one call per 32 KiB of the tile, then the record.
+    let mut frames = photocraft_format::PartFrames::default();
+    let frame_count = (256 * 256 * 4) / photocraft_format::PARTS_FRAME_BYTES;
+    for call in 1..frame_count {
+        assert!(parts.compress_some(0, &mut frames, &|| true).unwrap().is_none(), "frame {call} of {frame_count}");
+    }
+    let record = parts.compress_some(0, &mut frames, &|| true).unwrap().expect("the last frame completes the part");
+    assert_eq!(record, parts.compress(0, &Interrupt::NONE).unwrap(), "the same bytes in one go");
+    let objects = vec![(parts.path(0).unwrap().to_owned(), record.clone())];
+    let bundle = bundle_from_parts(parts.manifest(), &objects, &Interrupt::NONE).unwrap();
+    assert_eq!(load_from_bytes(&bundle).unwrap(), doc);
+    // Bytes after the last frame are not another frame: the object does not open.
+    let mut trailing = record;
+    trailing.extend_from_slice(&[1, 2, 3, 4]);
+    let bundle = bundle_from_parts(parts.manifest(), &[(parts.path(0).unwrap().to_owned(), trailing)], &Interrupt::NONE).unwrap();
+    assert!(load_from_bytes(&bundle).is_err());
 }

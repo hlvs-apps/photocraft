@@ -42,7 +42,7 @@ PhotoCraft → host:
 | `document` | `name`, `revision`, `document` (an `ArrayBuffer`, transferred) | File › Save wrote the document: asked for by `save`, or the user's own File › Save. |
 | `save-failed` | `error` | `save` could not write the document. |
 | `snapshot-start` | `revision` | A recovery copy of that revision is queued (below). |
-| `snapshot-work` | `revision` | The pending GUI paint frames finished; copy work starts on the next turn. No hashing/compression/transfer runs before this marker. |
+| `snapshot-work` | `revision` | The GUI stopped drawing; copy work starts on the next turn. No hashing/compression/transfer runs before this marker. |
 | `snapshot-part` | `revision`, `path` (a bundle object path, or `blobs/<blake3>.zst.part/<8-digit-hex-ordinal>` for a raw fragment), `data` (`ArrayBuffer`, transferred) | One compressed object or bounded raw blob fragment the host does not hold yet. |
 | `snapshot` | `revision`, `manifest` (`ArrayBuffer`, the bundle's `manifest.json`, transferred), `paths` (every object path it names), `parts` (how many this copy sent), `ms` (main-thread time of all its steps), `maxSliceMs` (its longest step), `slices` | The copy is complete: the host holds every object of `paths`, from this copy's `snapshot-part`s or earlier ones. |
 | `snapshot-failed` | `error` | A recovery copy could not be written. |
@@ -81,17 +81,20 @@ and hand back later:
 - A copy targets one short step per frame, about 6 ms of main-thread time
   (3 ms during a drag), each right after the browser has drawn a frame and never inside the
   GUI's own frames, against the document as it was at the copy's revision (editing goes on). A
-  new copy lets two pending GUI paint frames finish before any hashing, compression or transfer
-  (`snapshot-start` queues it, `snapshot-work` marks readiness, work starts on the next turn). A
-  hidden page skips that paint settling and throttles its timers: there the steps run on a timer, 100 ms
-  each, so a copy the host asked for as its page went is done sooner.
+  new copy waits until the GUI has stopped drawing (a browser turn without a GUI frame, at most
+  about half a second) before any hashing, compression or transfer (`snapshot-start` queues it,
+  `snapshot-work` marks readiness, work starts on the next turn). A hidden page skips that wait
+  and throttles its timers: there the steps run on a timer, 100 ms each, so a copy the host asked
+  for as its page went is done sooner.
   Each step first hashes tiles and blobs whose hash the document's save cache does not know yet
-  (an interrupted step keeps completed hashes and partial blob hash state), then prepares records
-  the host does not hold, posting each as a `snapshot-part`. Blobs over 1 MiB are raw fragments
-  of at most 256 KiB; they are joined and zstd-encoded only on explicit Restore. Hash progress
-  includes partial blob work, so large blobs no longer force longer preparation steps. A document
-  traversal that makes no progress can still extend the budget; this is a target, not a hard
-  real-time guarantee. `snapshot` closes the copy with the manifest and every record path it
+  (an interrupted step keeps completed hashes and partial blob hash state), then makes the
+  manifest, then prepares records the host does not hold, posting each as a `snapshot-part`.
+  A step stops at the first unit of work that ends past its budget and does at least one, so the
+  budget never grows: a unit is a tile's hash or 64 KiB of a blob's, one of the four steps that
+  make the manifest, or one zstd frame of a record (32 KiB of its object; a record is its frames
+  back to back). Blobs over 1 MiB are raw fragments of at most 256 KiB; they are joined and
+  zstd-encoded only on explicit Restore. The time of a unit depends on the machine, so the budget
+  is a target, not a hard real-time guarantee. `snapshot` closes the copy with the manifest and every record path it
   names. The host must commit that manifest last; before the first complete copy, recovery is
   not available. A replacement leaves the previous complete copy recoverable.
 - Objects are content-addressed, so the host keeps each part as a record of its own: a small

@@ -43,14 +43,17 @@ impl PcraftExportCache {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).prepare_parts(doc, &photocraft_format::SaveLimits::default(), ctl)
     }
 
-    /// [`Self::prepare_parts`] until `over` says the caller's time is up. Also answers whether
-    /// the call got further (hashed something new), so a caller can tell a document that needs
-    /// more steps from a document traversal too large for its budget.
-    pub fn prepare_parts_until(&self, doc: &Document, over: &(dyn Fn() -> bool + Sync)) -> (photocraft_format::Result<photocraft_format::Parts>, bool) {
-        let mut writer = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = writer.hash_progress();
-        let result = writer.prepare_parts(doc, &photocraft_format::SaveLimits::default(), &photocraft_raster::Interrupt::cancel_only(over));
-        (result, writer.hash_progress() > before)
+    /// [`Self::prepare_parts`] until `over` says the caller's time is up, resuming from `so_far`
+    /// ([`photocraft_format::PcraftWriter::prepare_parts_sliced`]): every call gets further, by a
+    /// tile, 64 KiB of a blob, or one step of making the manifest, and the parts come once all of
+    /// them are done.
+    pub fn prepare_parts_until(
+        &self,
+        doc: &Document,
+        over: &(dyn Fn() -> bool + Sync),
+        so_far: &mut photocraft_format::PartsSoFar,
+    ) -> photocraft_format::Result<photocraft_format::Parts> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).prepare_parts_sliced(doc, &photocraft_format::SaveLimits::default(), over, so_far)
     }
 }
 

@@ -45,16 +45,23 @@ fn decompress_bounded_with(data: &[u8], max: usize, exact: Option<usize>, what: 
     let zstd = |e: &dyn std::fmt::Display| {
         if ctl.cancelled() { FormatError::Cancelled(photocraft_raster::Cancelled) } else { FormatError::corrupt(format!("{what}: zstd: {e}")) }
     };
-    let input = crate::InterruptReader { bytes: data, offset: 0, ctl: *ctl, cancelled: false };
-    let mut dec = ruzstd::decoding::StreamingDecoder::new(input).map_err(|e| zstd(&e))?;
+    let mut input = crate::InterruptReader { bytes: data, offset: 0, ctl: *ctl, cancelled: false };
     let mut out = Vec::with_capacity(exact.unwrap_or(0).min(max).min(64 << 20));
     // `max` may be `usize::MAX`: one byte past it must not overflow.
     let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
-    let mut reader = (&mut dec).take(limit);
-    while reader.by_ref().take(64 << 10).read_to_end(&mut out).map_err(|e| zstd(&e))? > 0 {
+    // One frame, or several back to back, which the zstd format reads as one stream: a recovery
+    // part is a frame per 32 KiB of its object ([`Parts::compress_some`]).
+    loop {
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(&mut input).map_err(|e| zstd(&e))?;
+        let mut reader = (&mut dec).take(limit.saturating_sub(out.len() as u64));
+        while reader.by_ref().take(64 << 10).read_to_end(&mut out).map_err(|e| zstd(&e))? > 0 {
+            ctl.check()?;
+        }
         ctl.check()?;
+        if input.bytes.is_empty() || out.len() as u64 >= limit {
+            break;
+        }
     }
-    ctl.check()?;
     match exact {
         Some(n) if out.len() != n => Err(FormatError::corrupt(format!("{what}: expected {n} bytes, got {}", out.len()))),
         None if out.len() > max => Err(FormatError::LimitExceeded(format!("{what} exceeds {max} bytes"))),
@@ -418,7 +425,9 @@ type BlobHashCache = HashMap<usize, (Weak<Vec<u8>>, Hash)>;
 #[derive(Default)]
 struct BlobHashWork {
     partial: HashMap<usize, (Weak<Vec<u8>>, blake3::Hasher, usize)>,
-    chunks: usize,
+    /// Tiles and 64 KiB blob chunks hashed so far: shared, so the interrupt of a call in progress
+    /// can tell whether that call got further ([`PcraftWriter::prepare_parts_sliced`]).
+    chunks: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl BlobHashWork {
     fn hash(&mut self, data: &Arc<Vec<u8>>, ctl: &Interrupt) -> Result<Hash> {
@@ -429,7 +438,7 @@ impl BlobHashWork {
             ctl.check()?;
             hasher.update(chunk);
             *offset += chunk.len();
-            self.chunks = self.chunks.saturating_add(1);
+            self.chunks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let hash = hasher.finalize().to_hex().to_string();
         self.partial.remove(&key);
@@ -492,7 +501,7 @@ impl Sink for Collect<'_> {
         }
         let h = hash_for_save(&tile_le(tile, format.sample), &self.ctl)?;
         if let Some(work) = self.blob_hash_work.as_deref_mut() {
-            work.chunks = work.chunks.saturating_add(1);
+            work.chunks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if !self.tiles.contains_key(&h) {
             self.account(tile.bytes().len())?;
@@ -548,6 +557,19 @@ fn tile_le(t: &Tile, sample: SampleType) -> std::borrow::Cow<'_, [u8]> {
 pub const PARTS_RAW_BYTES: usize = 1 << 20;
 /// Maximum raw fragment transferred in one recovery step.
 pub const PARTS_FRAGMENT_BYTES: usize = 256 << 10;
+/// Content compressed into one zstd frame of a recovery part ([`Parts::compress_some`]): the unit
+/// of work a recovery step cannot interrupt. A whole tile (256 KiB to 1 MiB) compresses in tens of
+/// milliseconds in a browser; one frame of this much in a few.
+pub const PARTS_FRAME_BYTES: usize = 32 << 10;
+
+/// A recovery part being compressed a frame at a time ([`Parts::compress_some`]).
+#[derive(Debug, Default)]
+pub struct PartFrames {
+    part: Option<usize>,
+    /// Content bytes compressed so far.
+    done: usize,
+    bytes: Vec<u8>,
+}
 
 /// A recovery snapshot as separate parts ([`PcraftWriter::prepare_parts`]): the bundle's
 /// manifest and the content-addressed objects it names. Small objects use the bundle's zstd
@@ -591,42 +613,57 @@ impl Parts {
 
     /// One recovery record: a compressed whole object, or at most 256 KiB of a large blob.
     /// Raw fragments are joined only on explicit Restore, never during background snapshots.
+    /// The same bytes as [`Self::compress_some`] makes.
     pub fn compress(&self, i: usize, ctl: &Interrupt) -> Result<Vec<u8>> {
-        let (_, object) = self.objects.get(i).ok_or_else(|| FormatError::corrupt("no such snapshot part"))?;
-        ctl.check()?;
-        match object {
-            RecoveryObject::Whole(object) => {
-                let level = if object.content().len() > PARTS_RAW_BYTES {
-                    ruzstd::encoding::CompressionLevel::Uncompressed
-                } else {
-                    ruzstd::encoding::CompressionLevel::Fastest
-                };
-                object.compressed_at(level, usize::MAX, ctl)
+        let mut frames = PartFrames::default();
+        loop {
+            ctl.check()?;
+            if let Some(record) = self.compress_some(i, &mut frames, &|| true)? {
+                return Ok(record);
             }
-            RecoveryObject::Raw(bytes, range) => Ok(bytes.get(range.clone()).ok_or_else(|| FormatError::corrupt("snapshot fragment range"))?.to_vec()),
+        }
+    }
+
+    /// Part `i` ([`Self::compress`]) a zstd frame of at most [`PARTS_FRAME_BYTES`] of its object
+    /// at a time: at least one frame, then more until `enough` says stop. The record once it is
+    /// complete, `None` while it is not; `frames` holds the frames made so far between calls (and
+    /// starts over when it held another part's). A whole object is the frames back to back, which
+    /// read as one ([`crate::load_from_bytes`] reads every object that way). Large-blob fragments are
+    /// copied in one go.
+    pub fn compress_some(&self, i: usize, frames: &mut PartFrames, enough: &dyn Fn() -> bool) -> Result<Option<Vec<u8>>> {
+        let (_, object) = self.objects.get(i).ok_or_else(|| FormatError::corrupt("no such snapshot part"))?;
+        let object = match object {
+            RecoveryObject::Whole(object) => object,
+            RecoveryObject::Raw(bytes, range) => {
+                *frames = PartFrames::default();
+                return Ok(Some(bytes.get(range.clone()).ok_or_else(|| FormatError::corrupt("snapshot fragment range"))?.to_vec()));
+            }
+        };
+        if frames.part != Some(i) {
+            *frames = PartFrames { part: Some(i), ..Default::default() };
+        }
+        let content = object.content();
+        let level =
+            if content.len() > PARTS_RAW_BYTES { ruzstd::encoding::CompressionLevel::Uncompressed } else { ruzstd::encoding::CompressionLevel::Fastest };
+        loop {
+            let rest = content.get(frames.done..).ok_or_else(|| FormatError::corrupt("snapshot part offset"))?;
+            let frame = rest.get(..rest.len().min(PARTS_FRAME_BYTES)).unwrap_or(rest);
+            frames.bytes.try_reserve(frame.len() / 2).map_err(|_| FormatError::LimitExceeded("snapshot part memory".into()))?;
+            ruzstd::encoding::compress(frame, &mut frames.bytes, level);
+            frames.done += frame.len();
+            if frames.done >= content.len() {
+                return Ok(Some(std::mem::take(frames).bytes));
+            }
+            if enough() {
+                return Ok(None);
+            }
         }
     }
 }
 
-impl PcraftWriter {
-    /// How many tile and blob hashes this writer remembers (it never forgets a live one):
-    /// a caller that interrupted [`Self::prepare_parts`] sees from it whether the call got further.
-    pub fn known_hashes(&self) -> usize {
-        self.hash_cache.len() + self.blob_hash_cache.len()
-    }
-
-    /// Monotonic hashing progress, including chunks of a blob whose hash is not complete yet.
-    pub fn hash_progress(&self) -> usize {
-        self.blob_hash_work.chunks
-    }
-
-    /// Prepares `doc` as [`Parts`]: walks it and hashes the tiles and blobs whose hash this writer
-    /// does not know yet (it remembers those of earlier saves and snapshots of the same
-    /// allocations). Cooperative: when `ctl` trips it returns [`FormatError::Cancelled`] and keeps
-    /// completed hashes and partial blob hash states, so the next call resumes; a caller with a
-    /// time budget per frame calls it again until it returns the parts. Nothing is compressed.
-    pub fn prepare_parts(&mut self, doc: &Document, limits: &SaveLimits, ctl: &Interrupt) -> Result<Parts> {
-        let p = self.prepare_interruptible(doc, &SaveOptions::default(), limits, ctl)?;
+impl Parts {
+    /// The parts of a prepared bundle: its objects, a large blob as raw fragments.
+    fn of(p: Prepared, ctl: &Interrupt) -> Result<Self> {
         let mut objects = Vec::new();
         for (path, object) in p.objects {
             match object {
@@ -640,7 +677,81 @@ impl PcraftWriter {
                 object => objects.push((path, RecoveryObject::Whole(object))),
             }
         }
-        Ok(Parts { manifest: p.manifest, objects })
+        Ok(Self { manifest: p.manifest, objects })
+    }
+}
+
+/// What the calls of a sliced prepare made so far ([`PcraftWriter::prepare_parts_sliced`]).
+#[derive(Default)]
+pub struct PartsSoFar(Stage);
+
+/// The units of a sliced prepare after hashing, each run in one go: the walk with every hash known
+/// (making the manifest), the check that it holds no NaN, its JSON, then the check of the JSON's
+/// depth with the list of objects. Each is a share of what a manifest costs, none all of it.
+#[derive(Default)]
+enum Stage {
+    #[default]
+    Walk,
+    Walked(Box<Walked>),
+    Checked(Box<Walked>),
+    Written(Box<Walked>, Vec<u8>),
+}
+
+impl PcraftWriter {
+    /// How many tile and blob hashes this writer remembers (it never forgets a live one):
+    /// a caller that interrupted [`Self::prepare_parts`] sees from it whether the call got further.
+    pub fn known_hashes(&self) -> usize {
+        self.hash_cache.len() + self.blob_hash_cache.len()
+    }
+
+    /// Monotonic hashing progress, including chunks of a blob whose hash is not complete yet.
+    pub fn hash_progress(&self) -> usize {
+        self.blob_hash_work.chunks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Prepares `doc` as [`Parts`]: walks it and hashes the tiles and blobs whose hash this writer
+    /// does not know yet (it remembers those of earlier saves and snapshots of the same
+    /// allocations). Cooperative: when `ctl` trips it returns [`FormatError::Cancelled`] and keeps
+    /// completed hashes and partial blob hash states, so the next call resumes; a caller with a
+    /// time budget per frame calls it again until it returns the parts. Nothing is compressed.
+    pub fn prepare_parts(&mut self, doc: &Document, limits: &SaveLimits, ctl: &Interrupt) -> Result<Parts> {
+        Parts::of(self.prepare_interruptible(doc, &SaveOptions::default(), limits, ctl)?, ctl)
+    }
+
+    /// [`Self::prepare_parts`] a slice of a caller's time at a time, resuming from `so_far`, which
+    /// the caller keeps between the calls of one document's parts (and gives a fresh one for the
+    /// next). Stops with [`FormatError::Cancelled`] once `over` says the time is up, but only after
+    /// a unit of work, so every call gets further: hashing a tile or 64 KiB of a blob, or, once
+    /// nothing is left to hash, one of the steps that make the manifest and the list of objects
+    /// ([`PartsSoFar`]), which cannot stop part way. A caller calls it, a slice per frame, until
+    /// it returns the parts.
+    pub fn prepare_parts_sliced(&mut self, doc: &Document, limits: &SaveLimits, over: &(dyn Fn() -> bool + Sync), so_far: &mut PartsSoFar) -> Result<Parts> {
+        let hashed = self.blob_hash_work.chunks.clone();
+        let before = hashed.load(std::sync::atomic::Ordering::Relaxed);
+        // Hashing stops at the first check after this call hashed something; with nothing left
+        // to hash, the walk is one unit.
+        let stop = move || hashed.load(std::sync::atomic::Ordering::Relaxed) != before && over();
+        let none = &Interrupt::NONE;
+        loop {
+            so_far.0 = match std::mem::take(&mut so_far.0) {
+                Stage::Walk => Stage::Walked(Box::new(self.walk(doc, &SaveOptions::default(), limits, &Interrupt::cancel_only(&stop))?)),
+                Stage::Walked(walked) => {
+                    walked.check_finite(none)?;
+                    Stage::Checked(walked)
+                }
+                Stage::Checked(walked) => {
+                    let json = walked.json(limits, none)?;
+                    Stage::Written(walked, json)
+                }
+                Stage::Written(walked, json) => {
+                    check_manifest_depth_with(&json, none)?;
+                    return Parts::of(walked.prepared(json, none)?, none);
+                }
+            };
+            if over() {
+                return Err(photocraft_raster::Cancelled.into());
+            }
+        }
     }
 }
 
@@ -816,6 +927,60 @@ struct Prepared {
     manifest: Vec<u8>,
     objects: BTreeMap<String, Object>,
     stats: SaveStats,
+}
+
+/// A walked document ([`PcraftWriter::walk`]): its manifest and the objects it names. Made into a
+/// [`Prepared`] in steps that each run in one go, so a sliced prepare
+/// ([`PcraftWriter::prepare_parts_sliced`]) can stop between them.
+struct Walked {
+    manifest: Manifest,
+    tiles: BTreeMap<Hash, (Arc<Tile>, SampleType)>,
+    blobs: BTreeMap<Hash, Arc<Vec<u8>>>,
+}
+
+impl Walked {
+    /// serde_json writes NaN and the infinities as `null`, which the manifest's float fields
+    /// refuse on load (issue #1101): refuse the save instead, naming the value.
+    fn check_finite(&self, ctl: &Interrupt) -> Result<()> {
+        crate::finite::check_with(&self.manifest, ctl).map_err(|e| {
+            if ctl.cancelled() {
+                return FormatError::Cancelled(photocraft_raster::Cancelled);
+            }
+            match e {
+                crate::finite::Problem::NonFinite { path } => FormatError::NonFinite { path },
+                crate::finite::Problem::Other(m) => FormatError::Unsupported(format!("manifest: {m}")),
+            }
+        })?;
+        ctl.check().map_err(Into::into)
+    }
+
+    /// The manifest's JSON.
+    fn json(&self, limits: &SaveLimits, ctl: &Interrupt) -> Result<Vec<u8>> {
+        let mut writer = ManifestOutput { bytes: Vec::new(), max: limits.max_manifest_bytes, ctl: *ctl, full: false };
+        if let Err(e) = serde_json::to_writer_pretty(&mut writer, &self.manifest) {
+            ctl.check()?;
+            if writer.full {
+                return Err(FormatError::LimitExceeded("save manifest bytes".into()));
+            }
+            return Err(e.into());
+        }
+        Ok(writer.bytes)
+    }
+
+    /// The prepare, with the manifest's checked JSON.
+    fn prepared(self: Box<Self>, manifest: Vec<u8>, ctl: &Interrupt) -> Result<Prepared> {
+        let stats = SaveStats { tiles_total: self.tiles.len(), blobs_total: self.blobs.len(), manifest_bytes: manifest.len(), ..Default::default() };
+        let mut objects = BTreeMap::new();
+        for (h, (t, s)) in self.tiles {
+            ctl.check()?;
+            objects.insert(tile_path(&h), Object::Tile(t, s));
+        }
+        for (h, b) in self.blobs {
+            ctl.check()?;
+            objects.insert(blob_path(&h), Object::Blob(b));
+        }
+        Ok(Prepared { manifest, objects, stats })
+    }
 }
 
 enum Object {
@@ -1220,6 +1385,16 @@ impl PcraftWriter {
     }
 
     fn prepare_interruptible(&mut self, doc: &Document, opts: &SaveOptions, limits: &SaveLimits, ctl: &Interrupt) -> Result<Prepared> {
+        let walked = Box::new(self.walk(doc, opts, limits, ctl)?);
+        walked.check_finite(ctl)?;
+        let json = walked.json(limits, ctl)?;
+        check_manifest_depth_with(&json, ctl)?;
+        walked.prepared(json, ctl)
+    }
+
+    /// The first part of a prepare: the document walked, every tile and blob hashed (or its hash
+    /// known), the manifest made. The rest ([`Walked`]) hashes nothing.
+    fn walk(&mut self, doc: &Document, opts: &SaveOptions, limits: &SaveLimits, ctl: &Interrupt) -> Result<Walked> {
         ctl.check()?;
         // An alternate layout being shown is not the document's arrangement: every save (and
         // recovery copy) writes the document with it left, its edits recorded in its comp.
@@ -1254,39 +1429,7 @@ impl PcraftWriter {
             thumbnail: opts.thumbnail.as_ref().map(|_| THUMB.to_owned()),
             composite: opts.composite.as_ref().map(|_| COMPOSITE.to_owned()),
         };
-        // serde_json writes NaN and the infinities as `null`, which the manifest's float fields
-        // refuse on load (issue #1101): refuse the save instead, naming the value.
-        crate::finite::check_with(&manifest, ctl).map_err(|e| {
-            if ctl.cancelled() {
-                return FormatError::Cancelled(photocraft_raster::Cancelled);
-            }
-            match e {
-                crate::finite::Problem::NonFinite { path } => FormatError::NonFinite { path },
-                crate::finite::Problem::Other(m) => FormatError::Unsupported(format!("manifest: {m}")),
-            }
-        })?;
-        ctl.check()?;
-        let mut writer = ManifestOutput { bytes: Vec::new(), max: limits.max_manifest_bytes, ctl: *ctl, full: false };
-        if let Err(e) = serde_json::to_writer_pretty(&mut writer, &manifest) {
-            ctl.check()?;
-            if writer.full {
-                return Err(FormatError::LimitExceeded("save manifest bytes".into()));
-            }
-            return Err(e.into());
-        }
-        let manifest = writer.bytes;
-        check_manifest_depth_with(&manifest, ctl)?;
-        let stats = SaveStats { tiles_total: c.tiles.len(), blobs_total: c.blobs.len(), manifest_bytes: manifest.len(), ..Default::default() };
-        let mut objects = BTreeMap::new();
-        for (h, (t, s)) in c.tiles {
-            ctl.check()?;
-            objects.insert(tile_path(&h), Object::Tile(t, s));
-        }
-        for (h, b) in c.blobs {
-            ctl.check()?;
-            objects.insert(blob_path(&h), Object::Blob(b));
-        }
-        Ok(Prepared { manifest, objects, stats })
+        Ok(Walked { manifest, tiles: c.tiles, blobs: c.blobs })
     }
 
     /// Save as a ZIP bundle in memory.
